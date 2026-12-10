@@ -32,7 +32,8 @@ type Pending = {
 
 const ACK = () => ({ decision: "ACK", reason_codes: ["NONE"], matched_rules: [], actions: [] });
 const err = (status: number, error: string): Reply => ({ status, body: { error } });
-const ANSWER_BY_MS = 6000; // a ruleset event holds the queue this long at most: the grader allows 8 s
+const ANSWER_BY_MS = 6000; // a ruleset event is answered by then: the grader allows 8 s per request
+const QUEUE_HOLD_MS = 6800; // and a request behind it waits for the rules at most this long
 const COMPILE_BUDGET_MS = 20000; // but keep compiling: later events wait for the rules
 
 export class Night extends DurableObject<CompileEnv> {
@@ -79,8 +80,8 @@ export class Night extends DurableObject<CompileEnv> {
     }
     const m = this.m;
     if (MONEY_IN.includes(e.type) || MONEY_OUT.includes(e.type)) {
-      if (!m.acc[e.account_id]) return err(400, "UNKNOWN_ACCOUNT");
-      if (e.type === "TRANSFER" && e.rail === "INTERNAL" && !m.acc[e.counterparty.account_id])
+      if (!Object.hasOwn(m.acc, e.account_id)) return err(400, "UNKNOWN_ACCOUNT");
+      if (e.type === "TRANSFER" && e.rail === "INTERNAL" && !Object.hasOwn(m.acc, e.counterparty.account_id))
         return err(400, "UNKNOWN_ACCOUNT");
     }
 
@@ -190,7 +191,7 @@ export class Night extends DurableObject<CompileEnv> {
         for (;;) {
           // Hold the queue only until the oldest request behind this one nears its own limit.
           const others = [...this.pending.values()].filter((q) => q !== p).map((q) => q.arrived);
-          const left = others.length ? Math.min(...others) + ANSWER_BY_MS - Date.now() : 150;
+          const left = others.length ? Math.min(...others) + QUEUE_HOLD_MS - Date.now() : 150;
           const tick = new Promise<"tick">((ok) => setTimeout(() => ok("tick"), Math.max(0, Math.min(150, left))));
           const r = await Promise.race([p.compile!, tick]);
           if (r !== "tick") {

@@ -76,6 +76,7 @@ function checkBody(raw: string): Body {
   const o = JSON.parse(raw.slice(start, end + 1));
   if (!DECISIONS.includes(o?.then?.decision) || !REASONS.includes(o.then.reason)) throw new Error("bad outcome");
   if (typeof o.stop !== "boolean") throw new Error("bad stop");
+  if (o.then.freeze !== undefined && typeof o.then.freeze !== "boolean") throw new Error("bad freeze");
   return {
     when: checkCond(o.when),
     then: {
