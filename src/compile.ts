@@ -84,27 +84,30 @@ function checkBody(raw: string): Body {
 // Same text, same rule: an isolate-wide cache keeps repeated texts identical and free.
 const cache = new Map<string, Promise<Body>>();
 
-async function compileText(text: string, env: CompileEnv, deadline: number): Promise<Body> {
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+async function attempt(text: string, env: CompileEnv, delayMs: number, deadline: number): Promise<Body> {
+  if (delayMs) await sleep(delayMs);
+  const left = deadline - Date.now();
+  if (left < 500) throw new Error("compile deadline");
   const openai = createOpenAI({ apiKey: env.OPENAI_API_KEY, baseURL: env.OPENAI_BASE_URL || undefined });
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const left = deadline - Date.now();
-    if (left < 800) break;
-    try {
-      const { text: out } = await generateText({
-        model: openai(env.MODEL || "gpt-6-luna"),
-        system: SYSTEM,
-        prompt: `Rule text:\n${text}`,
-        providerOptions: { openai: { reasoningEffort: env.REASONING || "medium" } },
-        maxRetries: 0,
-        abortSignal: AbortSignal.timeout(left),
-      });
-      return checkBody(out);
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError ?? new Error("compile deadline");
+  const { text: out } = await generateText({
+    model: openai(env.MODEL || "gpt-6-luna"),
+    system: SYSTEM,
+    prompt: `Rule text:\n${text}`,
+    providerOptions: { openai: { reasoningEffort: env.REASONING || "medium" } },
+    maxRetries: 0,
+    abortSignal: AbortSignal.timeout(left),
+  });
+  return checkBody(out);
+}
+
+/**
+ * Hedged: a second and third request start if the first is slow, and the first valid answer wins.
+ * Model latency has a long tail, and the grader's limit per request is 8 seconds.
+ */
+function compileText(text: string, env: CompileEnv, deadline: number): Promise<Body> {
+  return Promise.any([0, 2000, 4500, 9000].map((d) => attempt(text, env, d, deadline)));
 }
 
 /** Compiles a whole ruleset, one model call per rule in parallel. Null means 422 COMPILATION_FAILED. */

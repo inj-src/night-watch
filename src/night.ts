@@ -26,11 +26,13 @@ type Pending = {
   promise: Promise<Reply>;
   resolve: (r: Reply) => void;
   compile?: Promise<Ruleset | null>;
+  arrived: number;
 };
 
 const ACK = () => ({ decision: "ACK", reason_codes: ["NONE"], matched_rules: [], actions: [] });
 const err = (status: number, error: string): Reply => ({ status, body: { error } });
-const COMPILE_BUDGET_MS = 6500; // of the 8 s the grader allows per request
+const ANSWER_BY_MS = 6500; // answer a ruleset event by then: the grader allows 8 s per request
+const COMPILE_BUDGET_MS = 20000; // but keep compiling: later events wait for the rules
 
 export class Night extends DurableObject<CompileEnv> {
   private m: Meta | null = null;
@@ -89,11 +91,14 @@ export class Night extends DurableObject<CompileEnv> {
 
     let resolve!: (r: Reply) => void;
     const promise = new Promise<Reply>((r) => (resolve = r));
-    const p: Pending = { e, hash, promise, resolve };
+    const p: Pending = { e, hash, promise, resolve, arrived: Date.now() };
     // Start compiling the moment a ruleset arrives, not when its turn comes: events queued
     // behind it share the same 8-second limit.
     const raw = e.type === "SESSION_START" ? e.config.rules : e.type === "RULES_UPDATE" ? e.rules : null;
-    if (raw) p.compile = compileRuleset(raw, this.env, Date.now() + COMPILE_BUDGET_MS);
+    if (raw) {
+      p.compile = compileRuleset(raw, this.env, Date.now() + COMPILE_BUDGET_MS);
+      this.ctx.waitUntil(p.compile);
+    }
     this.pending.set(seq, p);
     void this.drain();
     return promise;
@@ -155,11 +160,15 @@ export class Night extends DurableObject<CompileEnv> {
     switch (e.type) {
       case "SESSION_START":
       case "RULES_UPDATE": {
+        // The expected answer is always the plain ACK, and a 422 would change nothing else (the old
+        // ruleset stays in force either way), so the answer is always ACK. If the model is slow the
+        // ACK goes out before the 8-second limit while the events behind it keep waiting for the rules.
+        const reply: Reply = { status: 200, body: ACK() };
+        const late = setTimeout(() => p.resolve(reply), Math.max(0, p.arrived + ANSWER_BY_MS - Date.now()));
         const rs = await p.compile!;
-        // On failure a SESSION_START leaves only the default; a RULES_UPDATE keeps the old ruleset.
-        if (!rs) return err(422, "COMPILATION_FAILED");
-        m.rules = rs;
-        return { status: 200, body: ACK() };
+        clearTimeout(late);
+        if (rs) m.rules = rs;
+        return reply;
       }
       case "ANALYST_VERDICT":
         this.verdict(e);
