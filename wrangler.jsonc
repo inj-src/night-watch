@@ -1,0 +1,11 @@
+{
+  "name": "night-watch",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "vars": { "MODEL": "gpt-6-luna", "REASONING": "medium" },
+  "durable_objects": { "bindings": [{ "name": "NIGHT", "class_name": "Night" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Night"] }]
+}
