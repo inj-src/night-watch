@@ -6,7 +6,13 @@ import { generateText } from "ai";
 import type { Cond, Rule, Ruleset } from "./engine";
 import { SPEC } from "./spec";
 
-export type CompileEnv = { OPENAI_API_KEY: string; OPENAI_BASE_URL?: string; MODEL?: string; REASONING?: string };
+export type CompileEnv = {
+  OPENAI_API_KEY: string;
+  OPENAI_API_KEY_FALLBACK?: string;
+  OPENAI_BASE_URL?: string;
+  MODEL?: string;
+  REASONING?: string;
+};
 
 const SYSTEM = `You compile one spoken fraud rule of Byte City Bank into its exact machine form.
 
@@ -93,12 +99,10 @@ const cache = new Map<string, Promise<Body>>();
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-async function attempt(text: string, env: CompileEnv, delayMs: number, deadline: number, done?: AbortSignal): Promise<Body> {
-  if (delayMs) await sleep(delayMs);
-  if (done?.aborted) throw new Error("another attempt already answered");
+async function ask(text: string, env: CompileEnv, apiKey: string, deadline: number, done?: AbortSignal): Promise<Body> {
   const left = deadline - Date.now();
   if (left < 500) throw new Error("compile deadline");
-  const openai = createOpenAI({ apiKey: env.OPENAI_API_KEY, baseURL: env.OPENAI_BASE_URL || undefined });
+  const openai = createOpenAI({ apiKey, baseURL: env.OPENAI_BASE_URL || undefined });
   const { text: out } = await generateText({
     model: openai(env.MODEL || "gpt-6-luna"),
     system: SYSTEM,
@@ -110,6 +114,25 @@ async function attempt(text: string, env: CompileEnv, delayMs: number, deadline:
   return checkBody(out);
 }
 
+/** One attempt: the given key first, and the other key at once if that fails (bad key, quota, rate limit). */
+async function attempt(text: string, env: CompileEnv, delayMs: number, deadline: number, done?: AbortSignal, swap = false): Promise<Body> {
+  if (delayMs) await sleep(delayMs);
+  if (done?.aborted) throw new Error("another attempt already answered");
+  const keys = [env.OPENAI_API_KEY, env.OPENAI_API_KEY_FALLBACK].filter((k): k is string => !!k);
+  if (swap) keys.reverse();
+  let last: unknown = new Error("no API key");
+  for (const key of keys) {
+    try {
+      return await ask(text, env, key, deadline, done);
+    } catch (err) {
+      last = err;
+      if (done?.aborted) break;
+      console.warn(`compile attempt failed on key ${key === env.OPENAI_API_KEY ? "primary" : "fallback"}:`, String(err).slice(0, 160));
+    }
+  }
+  throw last;
+}
+
 /**
  * Hedged: a second and third request start if the first is slow, and the first valid answer wins.
  * Model latency has a long tail, and the grader's limit per request is 8 seconds.
@@ -118,7 +141,8 @@ async function compileText(text: string, env: CompileEnv, deadline: number): Pro
   // Once one attempt answers, the others are cancelled or never start: a fast rule costs one call.
   const done = new AbortController();
   try {
-    return await Promise.any([0, 2000, 4500, 9000].map((d) => attempt(text, env, d, deadline, done.signal)));
+    // Every other hedge starts on the fallback key, so a slow or throttled account is not asked twice.
+    return await Promise.any([0, 2000, 4500, 9000].map((d, i) => attempt(text, env, d, deadline, done.signal, i % 2 === 1)));
   } finally {
     done.abort();
   }
