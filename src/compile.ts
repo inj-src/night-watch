@@ -18,6 +18,8 @@ const SYSTEM = `You compile one spoken fraud rule of Byte City Bank into its exa
 
 Return ONLY a JSON object, no prose, no code fence:
 {"when": condition, "then": {"decision": "APPROVE"|"HOLD"|"DECLINE", "reason": reason, "freeze": boolean}, "stop": boolean}
+When several numbered rule texts are given, compile each one on its own and return ONLY a JSON array with one
+such object per rule, in the order given.
 
 condition is one of:
   {"fact": keyword, "op": operator, "value": value}
@@ -33,7 +35,10 @@ How to translate:
   current event counts. Pick the one keyword whose definition matches every detail of the phrase.
 - If the phrase describes something the table does NOT define (a risk score, a count over a window the table does
   not list, any other quantity), never substitute a similar keyword. Use the fact name "unknown.<short_snake_name>".
-- A phrase that only says what kind of event it is ("it is a card payment") is {"fact":"event.type","op":"eq","value":"CARD_TXN"}.
+- A phrase that only says what kind of event it is ("it is a card payment") is {"fact":"event.type","op":"eq","value":"CARD_TXN"};
+  event types are named by their plain name in the Event types table and written as its keyword ("incoming remittance" -> "REMITTANCE_IN").
+- Use {"not": ...} ONLY where the text says "it is not the case that ...". A boolean said to be false
+  ("the payee is not new", "made away from the customer's home place") is {"op":"eq","value":false}, never a not.
   A phrase like "a transfer to a payee they have never paid before" is just counterparty.is_new eq true, as in the worked example.
 - Boundaries: "X or more"/"at least X" = gte; "X or less"/"no more than X" = lte; "more than X" = gt; "less than X" = lt.
 - "is not equal to"/"is something other than" = neq. "it is not the case that ..." = {"not": ...} over the whole group it covers.
@@ -75,11 +80,7 @@ function checkCond(c: any, depth = 0): Cond {
 
 type Body = Pick<Rule, "when" | "then" | "stop">;
 
-function checkBody(raw: string): Body {
-  const start = raw.indexOf("{");
-  const end = raw.lastIndexOf("}");
-  if (start < 0 || end < start) throw new Error("no JSON");
-  const o = JSON.parse(raw.slice(start, end + 1));
+function checkOne(o: any): Body {
   if (!DECISIONS.includes(o?.then?.decision) || !REASONS.includes(o.then.reason)) throw new Error("bad outcome");
   if (typeof o.stop !== "boolean") throw new Error("bad stop");
   if (o.then.freeze !== undefined && typeof o.then.freeze !== "boolean") throw new Error("bad freeze");
@@ -94,28 +95,42 @@ function checkBody(raw: string): Body {
   };
 }
 
-// Same text, same rule: an isolate-wide cache keeps repeated texts identical and free.
-const cache = new Map<string, Promise<Body>>();
+/** Parses the model's answer for `n` rules: one object, or an array of exactly `n` objects. */
+function checkAnswer(raw: string, n: number): Body[] {
+  const [open, close] = n === 1 ? ["{", "}"] : ["[", "]"];
+  const start = raw.indexOf(open);
+  const end = raw.lastIndexOf(close);
+  if (start < 0 || end < start) throw new Error("no JSON");
+  const parsed = JSON.parse(raw.slice(start, end + 1));
+  const list = n === 1 ? [parsed] : parsed;
+  if (!Array.isArray(list) || list.length !== n) throw new Error("wrong number of rules");
+  return list.map(checkOne);
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-async function ask(text: string, env: CompileEnv, apiKey: string, deadline: number, done?: AbortSignal): Promise<Body> {
+async function ask(texts: string[], env: CompileEnv, apiKey: string, deadline: number, done?: AbortSignal): Promise<Body[]> {
   const left = deadline - Date.now();
   if (left < 500) throw new Error("compile deadline");
   const openai = createOpenAI({ apiKey, baseURL: env.OPENAI_BASE_URL || undefined });
+  const prompt =
+    texts.length === 1
+      ? `Rule text:\n${texts[0]}`
+      : `Compile these ${texts.length} rules. Return a JSON array of ${texts.length} objects, in this order.\n\n` +
+        texts.map((t, i) => `Rule ${i + 1} text:\n${t}`).join("\n\n");
   const { text: out } = await generateText({
     model: openai(env.MODEL || "gpt-6-luna"),
     system: SYSTEM,
-    prompt: `Rule text:\n${text}`,
+    prompt,
     providerOptions: { openai: { reasoningEffort: env.REASONING || "medium" } },
     maxRetries: 0,
     abortSignal: done ? AbortSignal.any([done, AbortSignal.timeout(left)]) : AbortSignal.timeout(left),
   });
-  return checkBody(out);
+  return checkAnswer(out, texts.length);
 }
 
 /** One attempt: the given key first, and the other key at once if that fails (bad key, quota, rate limit). */
-async function attempt(text: string, env: CompileEnv, delayMs: number, deadline: number, done?: AbortSignal, swap = false): Promise<Body> {
+async function attempt(texts: string[], env: CompileEnv, delayMs: number, deadline: number, done?: AbortSignal, swap = false): Promise<Body[]> {
   if (delayMs) await sleep(delayMs);
   if (done?.aborted) throw new Error("another attempt already answered");
   const keys = [env.OPENAI_API_KEY, env.OPENAI_API_KEY_FALLBACK].filter((k): k is string => !!k);
@@ -123,7 +138,7 @@ async function attempt(text: string, env: CompileEnv, delayMs: number, deadline:
   let last: unknown = new Error("no API key");
   for (const key of keys) {
     try {
-      return await ask(text, env, key, deadline, done);
+      return await ask(texts, env, key, deadline, done);
     } catch (err) {
       last = err;
       if (done?.aborted) break;
@@ -134,53 +149,65 @@ async function attempt(text: string, env: CompileEnv, delayMs: number, deadline:
 }
 
 /**
- * Hedged: a second and third request start if the first is slow, and the first valid answer wins.
+ * Hedged: further requests start if the first is slow, and the first valid answer wins.
  * Model latency has a long tail, and the grader's limit per request is 8 seconds.
  */
-async function compileText(text: string, env: CompileEnv, deadline: number): Promise<Body> {
-  // Once one attempt answers, the others are cancelled or never start: a fast rule costs one call.
+async function compileTexts(texts: string[], env: CompileEnv, deadline: number): Promise<Body[]> {
+  // Once one attempt answers, the others are cancelled or never start: a fast answer costs one call.
+  // Every other hedge starts on the fallback key, so a slow or throttled account is not asked twice.
   const done = new AbortController();
   try {
-    // Every other hedge starts on the fallback key, so a slow or throttled account is not asked twice.
-    return await Promise.any([0, 2000, 4500, 9000].map((d, i) => attempt(text, env, d, deadline, done.signal, i % 2 === 1)));
+    return await Promise.any(HEDGE_MS.map((d, i) => attempt(texts, env, d, deadline, done.signal, i % 2 === 1)));
   } finally {
     done.abort();
   }
 }
 
+// A Worker may hold 6 outbound connections at once, so a ruleset compiles in at most 6 parallel
+// calls: one rule per call up to 6 rules (the most accurate and fastest, about 3 s), then 2 per
+// call up to 12, and so on. Each extra rule in a call adds over a second of model output.
+const MAX_GROUPS = 6;
+// A hedge only pays off on a stuck call; a normal one under load takes 3 to 5 s.
+const HEDGE_MS = [0, 4000, 7000];
+
+// Same text, same rule. Only finished results are shared: a promise still in flight belongs to the
+// night that started it and must not be awaited from another Durable Object.
+const cache = new Map<string, Body>();
+
 const NEVER: Body["when"] = { any: [] };
 
 /**
- * Compiles a whole ruleset, one hedged model call per enabled rule, all in parallel.
- * A rule that cannot be compiled never matches; the rest of the ruleset still goes live, which
- * loses far less than keeping the whole previous ruleset. Null only when every rule failed.
+ * Compiles a whole ruleset. Up to 6 enabled rules get one model call each; a larger ruleset is
+ * split into 6 groups compiled in parallel. A rule that cannot be compiled never matches; the
+ * rest of the ruleset still goes live, which loses far less than keeping the whole previous
+ * ruleset. Null only when every enabled rule failed.
  */
 export async function compileRuleset(raw: any, env: CompileEnv, deadline: number): Promise<Ruleset | null> {
   const list: any[] = Array.isArray(raw?.rules) ? raw.rules : [];
-  let failed = 0;
-  const rules: Rule[] = await Promise.all(
-    list.map(async (r): Promise<Rule> => {
-      const base = { id: r.id, priority: r.priority, enabled: r.enabled !== false };
-      const dead: Rule = { ...base, enabled: false, when: NEVER, then: { decision: "APPROVE", reason: "NONE", freeze: false }, stop: false };
-      // A disabled rule is skipped completely, so it is never compiled.
-      if (!base.enabled) return dead;
-      let p = cache.get(r.text);
-      if (!p) {
-        p = compileText(r.text, env, deadline);
-        cache.set(r.text, p);
-        p.catch(() => cache.delete(r.text));
-      }
+  // A disabled rule is skipped completely, so it is never compiled.
+  const enabled = list.filter((r) => r.enabled !== false);
+  const todo = [...new Set(enabled.map((r) => String(r.text)))].filter((t) => !cache.has(t));
+  const groups: string[][] = Array.from({ length: Math.min(MAX_GROUPS, todo.length) }, () => []);
+  todo.forEach((t, i) => groups[i % groups.length]!.push(t));
+  await Promise.all(
+    groups.map(async (texts) => {
       try {
-        return { ...base, ...(await p) };
+        const bodies = await compileTexts(texts, env, deadline);
+        texts.forEach((t, i) => cache.set(t, bodies[i]!));
       } catch (err) {
-        failed++;
-        console.error("rule failed to compile", r.id, String(err));
-        return dead;
+        console.error("rules failed to compile", texts.length, String(err).slice(0, 200));
       }
     }),
   );
-  const enabled = list.filter((r) => r.enabled !== false).length;
-  if (enabled > 0 && failed === enabled) return null;
+  let failed = 0;
+  const rules: Rule[] = list.map((r) => {
+    const base = { id: r.id, priority: r.priority, enabled: r.enabled !== false };
+    const body = base.enabled ? cache.get(String(r.text)) : undefined;
+    if (body) return { ...base, ...body };
+    if (base.enabled) failed++;
+    return { ...base, enabled: false, when: NEVER, then: { decision: "APPROVE", reason: "NONE", freeze: false }, stop: false };
+  });
+  if (enabled.length > 0 && failed === enabled.length) return null;
   return { version: raw.version, default: raw.default, rules };
 }
 
@@ -189,5 +216,6 @@ let warmedAt = 0;
 export async function warm(env: CompileEnv): Promise<void> {
   if (Date.now() - warmedAt < 240_000) return;
   warmedAt = Date.now();
-  await attempt("If the amount is 1 Taka or more, approve it with no fraud reason, and keep checking the rest.", env, 0, Date.now() + 15_000).catch(() => {});
+  const text = "If the amount is 1 Taka or more, approve it with no fraud reason, and keep checking the rest.";
+  await attempt([text], env, 0, Date.now() + 15_000).catch(() => {});
 }

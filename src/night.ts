@@ -108,7 +108,8 @@ export class Night extends DurableObject<CompileEnv> {
       this.ctx.waitUntil(p.compile);
     }
     this.pending.set(seq, p);
-    void this.drain();
+    // waitUntil: an early ACK may end this request before the event is stored.
+    this.ctx.waitUntil(this.drain());
     return promise;
   }
 
