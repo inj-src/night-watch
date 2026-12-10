@@ -48,6 +48,27 @@ pnpm run deploy                            # wrangler deploy
 
 `BASE_URL=https://... node test/night0.mjs` replays against a deployed service.
 
+## Tech stack and credits
+
+- **Runtime and hosting:** [Cloudflare Workers](https://developers.cloudflare.com/workers/) with
+  [Durable Objects](https://developers.cloudflare.com/durable-objects/) (SQLite-backed storage), deployed with
+  [Wrangler](https://developers.cloudflare.com/workers/wrangler/).
+- **Language:** TypeScript.
+- **Libraries:** [Hono](https://hono.dev) (routing), [Vercel AI SDK](https://ai-sdk.dev) (`ai`, `@ai-sdk/openai`)
+  for the model call, [zod](https://zod.dev) (a dependency of the AI SDK).
+- **AI model used by the service:** OpenAI `gpt-6-luna` (medium reasoning) through the OpenAI API. It is used for
+  one thing only: translating each rule's English text into the rule language. Every decision, balance, fact and
+  feature is computed by ordinary code.
+
+## AI tools used to build this
+
+- **Claude Code** (Anthropic, model Claude Fable 5.2) wrote the code with the team directing the design.
+- **Code review** by Claude Opus 5.5, OpenAI GPT-6.2 Sol and Google Gemini 4 Neon; their findings were fixed
+  in the commits marked "council" and "Gemini review".
+- **Google Antigravity (Gemini)** was used to summarise the problem statement at the start.
+
+All code in this repository was written during the contest window on 10 December 2026.
+
 ## One assumption
 
 The documents do not say how several matched rules combine. This engine takes the strictest decision
