@@ -5,7 +5,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "observability": { "enabled": true },
-  "vars": { "MODEL": "gpt-6-luna", "REASONING": "medium" },
+  "vars": { "MODEL": "gpt-6-luna", "REASONING": "medium", "SERVICE_TIER": "priority" },
   "durable_objects": { "bindings": [{ "name": "NIGHT", "class_name": "Night" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Night"] }]
 }

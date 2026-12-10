@@ -12,6 +12,7 @@ export type CompileEnv = {
   OPENAI_BASE_URL?: string;
   MODEL?: string;
   REASONING?: string;
+  SERVICE_TIER?: string;
 };
 
 const SYSTEM = `You compile one spoken fraud rule of Byte City Bank into its exact machine form.
@@ -107,7 +108,10 @@ async function ask(text: string, env: CompileEnv, apiKey: string, deadline: numb
     model: openai(env.MODEL || "gpt-6-luna"),
     system: SYSTEM,
     prompt: `Rule text:\n${text}`,
-    providerOptions: { openai: { reasoningEffort: env.REASONING || "medium" } },
+    // The priority tier ("fast") answers about 20% sooner with a much tighter spread.
+    providerOptions: {
+      openai: { reasoningEffort: env.REASONING || "medium", ...(env.SERVICE_TIER ? { serviceTier: env.SERVICE_TIER } : {}) },
+    },
     maxRetries: 0,
     abortSignal: done ? AbortSignal.any([done, AbortSignal.timeout(left)]) : AbortSignal.timeout(left),
   });
