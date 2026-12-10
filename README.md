@@ -69,8 +69,3 @@ pnpm run deploy                            # wrangler deploy
 
 All code in this repository was written during the contest window on 10 December 2026.
 
-## One assumption
-
-The documents do not say how several matched rules combine. This engine takes the strictest decision
-(DECLINE over HOLD over APPROVE) and lists the reasons of all matched rules in evaluation order, without
-repeats (`combine` in `src/engine.ts`).
