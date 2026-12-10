@@ -90,6 +90,8 @@ export function validateEvent(e: Record<string, any>): string | null {
     if (!TYPES.includes(e.type)) throw new Bad("UNKNOWN_TYPE");
     need(e, "ts", "ts");
     need(e, "received_at", "ts");
+    // The bank never receives an event before it happened.
+    if (parseTs(e.received_at)! < parseTs(e.ts)!) throw new Bad("INVALID_FIELD");
     const t = e.type as string;
     if (!NO_CUSTOMER.includes(t)) customer(e);
     if (MONEY_IN.includes(t) || MONEY_OUT.includes(t)) {

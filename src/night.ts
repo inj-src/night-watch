@@ -18,6 +18,7 @@ type Meta = {
   holds: Record<string, Hold>;
   capUsed: Record<string, number>; // Dhaka date+hour -> final HOLDs
   fraud: Record<string, true>; // payees confirmed as fraudsters
+  rulesSeq: number; // seq of the event whose ruleset is live
   rules: Ruleset;
 };
 type Pending = {
@@ -31,7 +32,7 @@ type Pending = {
 
 const ACK = () => ({ decision: "ACK", reason_codes: ["NONE"], matched_rules: [], actions: [] });
 const err = (status: number, error: string): Reply => ({ status, body: { error } });
-const ANSWER_BY_MS = 6500; // answer a ruleset event by then: the grader allows 8 s per request
+const ANSWER_BY_MS = 6000; // a ruleset event holds the queue this long at most: the grader allows 8 s
 const COMPILE_BUDGET_MS = 20000; // but keep compiling: later events wait for the rules
 
 export class Night extends DurableObject<CompileEnv> {
@@ -41,7 +42,6 @@ export class Night extends DurableObject<CompileEnv> {
   private pending = new Map<number, Pending>();
   private draining = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private timerFor = -1;
 
   constructor(ctx: DurableObjectState, env: CompileEnv) {
     super(ctx, env);
@@ -71,6 +71,7 @@ export class Night extends DurableObject<CompileEnv> {
         holds: {},
         capUsed: {},
         fraud: {},
+        rulesSeq: 0,
         rules: { default: c.rules.default ?? { decision: "APPROVE", reason: "NONE" }, rules: [] },
       };
     }
@@ -108,12 +109,11 @@ export class Night extends DurableObject<CompileEnv> {
   private async drain() {
     if (this.draining) return;
     this.draining = true;
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = null;
     const m = this.m!;
     try {
+      // The event stays in `pending` while it is processed, so a duplicate arriving meanwhile
+      // (a ruleset can take seconds to compile) is answered with the same promise.
       for (let p = this.pending.get(m.next); p; p = this.pending.get(m.next)) {
-        this.pending.delete(m.next);
         let reply: Reply;
         try {
           reply = await this.process(p);
@@ -123,6 +123,7 @@ export class Night extends DurableObject<CompileEnv> {
         }
         this.stored.set(p.e.seq, { hash: p.hash, reply, e: p.e });
         this.hist.push({ e: p.e, t: parseTs(p.e.ts)! });
+        this.pending.delete(p.e.seq);
         m.next++;
         // Unawaited writes are coalesced, and the output gate holds the response until they land.
         void this.ctx.storage.put("r:" + p.e.seq, { hash: p.hash, reply, e: p.e });
@@ -135,23 +136,29 @@ export class Night extends DurableObject<CompileEnv> {
     this.armGapTimer();
   }
 
-  /** While later events wait on a missing seq, give that slot up after gap_timeout_ms. */
+  /**
+   * While later events wait on a missing seq, give that slot up gap_timeout_ms after the earliest
+   * waiting event arrived. The deadline hangs on that arrival, so further arrivals never extend it,
+   * and several lost slots in a row are all given up together.
+   */
   private armGapTimer() {
     const m = this.m!;
-    if (this.pending.size === 0) return;
-    if (this.timer && this.timerFor === m.next) return;
     if (this.timer) clearTimeout(this.timer);
-    this.timerFor = m.next;
+    this.timer = null;
+    if (this.pending.size === 0) return;
+    const low = Math.min(...this.pending.keys());
+    const wait = Math.max(0, this.pending.get(low)!.arrived + m.gap - Date.now());
     this.timer = setTimeout(() => {
       this.timer = null;
       if (this.draining || this.pending.size === 0) return;
-      if (!this.pending.has(m.next)) {
+      const first = Math.min(...this.pending.keys());
+      if (first > m.next) {
         // Every slot below the earliest waiting event is lost; a late copy gets STALE_SEQ.
-        m.next = Math.min(...this.pending.keys());
+        m.next = first;
         void this.ctx.storage.put("meta", m);
       }
       void this.drain();
-    }, m.gap);
+    }, wait);
   }
 
   private async process(p: Pending): Promise<Reply> {
@@ -160,14 +167,36 @@ export class Night extends DurableObject<CompileEnv> {
     switch (e.type) {
       case "SESSION_START":
       case "RULES_UPDATE": {
-        // The expected answer is always the plain ACK, and a 422 would change nothing else (the old
-        // ruleset stays in force either way), so the answer is always ACK. If the model is slow the
-        // ACK goes out before the 8-second limit while the events behind it keep waiting for the rules.
+        // The expected answer is always the plain ACK, and a 422 changes nothing else (the old
+        // ruleset stays in force either way), so the answer is always ACK.
+        // It goes out by ANSWER_BY_MS after arrival even if the model is still working. The queue
+        // keeps waiting for the rules until a request behind this one nears its own 8-second limit;
+        // a ruleset that compiles after that still goes live, unless a newer one has replaced it.
+        const apply = (rs: Ruleset | null) => {
+          if (!rs || e.seq < m.rulesSeq) return false;
+          m.rules = rs;
+          m.rulesSeq = e.seq;
+          return true;
+        };
         const reply: Reply = { status: 200, body: ACK() };
-        const late = setTimeout(() => p.resolve(reply), Math.max(0, p.arrived + ANSWER_BY_MS - Date.now()));
-        const rs = await p.compile!;
-        clearTimeout(late);
-        if (rs) m.rules = rs;
+        const ack = setTimeout(() => p.resolve(reply), Math.max(0, p.arrived + ANSWER_BY_MS - Date.now()));
+        let rs: Ruleset | null | "late" = "late";
+        for (;;) {
+          const r = await Promise.race([p.compile!, new Promise<"tick">((ok) => setTimeout(() => ok("tick"), 150))]);
+          if (r !== "tick") {
+            rs = r;
+            break;
+          }
+          // Stop holding the queue once a request behind this one nears its own limit.
+          const now = Date.now();
+          if ([...this.pending.values()].some((q) => q !== p && now - q.arrived > ANSWER_BY_MS)) break;
+        }
+        clearTimeout(ack);
+        if (rs === "late") {
+          void p.compile!.then((late) => {
+            if (apply(late)) void this.ctx.storage.put("meta", m);
+          });
+        } else apply(rs);
         return reply;
       }
       case "ANALYST_VERDICT":

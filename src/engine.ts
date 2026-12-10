@@ -90,7 +90,7 @@ const SEVERITY: Record<Decision, number> = { APPROVE: 0, HOLD: 1, DECLINE: 2 };
 /**
  * How several matched rules become one decision. The documents do not spell this out, so this is
  * the one deliberate assumption of the engine: the strictest decision wins, and reason_codes lists
- * the reasons of the matched rules that carry that decision, in evaluation order, without repeats.
+ * the reasons of all matched rules in evaluation order, without repeats, NONE only when nothing else.
  */
 export function combine(matched: Rule[], dflt: Ruleset["default"]): { decision: Decision; reasons: string[] } {
   if (matched.length === 0) return { decision: dflt.decision, reasons: [dflt.reason] };
@@ -100,7 +100,7 @@ export function combine(matched: Rule[], dflt: Ruleset["default"]): { decision: 
   );
   const reasons: string[] = [];
   for (const r of matched)
-    if (r.then.decision === decision && r.then.reason !== "NONE" && !reasons.includes(r.then.reason))
+    if (r.then.reason !== "NONE" && !reasons.includes(r.then.reason))
       reasons.push(r.then.reason);
   return { decision, reasons: reasons.length ? reasons : ["NONE"] };
 }

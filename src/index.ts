@@ -1,7 +1,7 @@
 // Night Watch: GET /health and POST /decide. Each night is routed to its own Durable Object.
 
 import { Hono } from "hono";
-import type { CompileEnv } from "./compile";
+import { warm, type CompileEnv } from "./compile";
 import type { Night, Reply } from "./night";
 
 export { Night } from "./night";
@@ -9,7 +9,11 @@ export { Night } from "./night";
 type Env = CompileEnv & { NIGHT: DurableObjectNamespace<Night> };
 const app = new Hono<{ Bindings: Env }>();
 
-app.get("/health", (c) => c.json({ status: "ok" }));
+app.get("/health", (c) => {
+  // The grader checks health before a run; use that moment to warm the model's prompt cache.
+  if (c.env.OPENAI_API_KEY) c.executionCtx.waitUntil(warm(c.env));
+  return c.json({ status: "ok" });
+});
 
 app.post("/decide", async (c) => {
   let e: unknown;

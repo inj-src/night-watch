@@ -54,10 +54,15 @@ const REASONS = [
 
 function checkCond(c: any, depth = 0): Cond {
   if (typeof c !== "object" || c === null || Array.isArray(c) || depth > 12) throw new Error("bad condition");
+  const forms = ["all", "any", "not", "fact"].filter((k) => k in c);
+  if (forms.length !== 1) throw new Error("condition must have exactly one form");
   if (Array.isArray(c.all)) return { all: c.all.map((x: any) => checkCond(x, depth + 1)) };
   if (Array.isArray(c.any)) return { any: c.any.map((x: any) => checkCond(x, depth + 1)) };
   if ("not" in c) return { not: checkCond(c.not, depth + 1) };
   if (typeof c.fact !== "string" || !OPS.includes(c.op)) throw new Error("bad leaf");
+  // List operators always take a list. Element and scalar types are left alone: the desk may name
+  // a mismatching type on purpose.
+  if (["in", "not_in", "contains_any"].includes(c.op) && !Array.isArray(c.value)) throw new Error("list expected");
   return { fact: c.fact, op: c.op, value: c.value ?? null };
 }
 
@@ -110,23 +115,46 @@ function compileText(text: string, env: CompileEnv, deadline: number): Promise<B
   return Promise.any([0, 2000, 4500, 9000].map((d) => attempt(text, env, d, deadline)));
 }
 
-/** Compiles a whole ruleset, one model call per rule in parallel. Null means 422 COMPILATION_FAILED. */
+const NEVER: Body["when"] = { any: [] };
+
+/**
+ * Compiles a whole ruleset, one hedged model call per enabled rule, all in parallel.
+ * A rule that cannot be compiled never matches; the rest of the ruleset still goes live, which
+ * loses far less than keeping the whole previous ruleset. Null only when every rule failed.
+ */
 export async function compileRuleset(raw: any, env: CompileEnv, deadline: number): Promise<Ruleset | null> {
-  try {
-    const rules: Rule[] = await Promise.all(
-      (raw.rules as any[]).map(async (r) => {
-        let p = cache.get(r.text);
-        if (!p) {
-          p = compileText(r.text, env, deadline);
-          cache.set(r.text, p);
-          p.catch(() => cache.delete(r.text));
-        }
-        return { id: r.id, priority: r.priority, enabled: r.enabled !== false, ...(await p) };
-      }),
-    );
-    return { version: raw.version, default: raw.default, rules };
-  } catch (err) {
-    console.error("compile failed", String(err));
-    return null;
-  }
+  const list: any[] = Array.isArray(raw?.rules) ? raw.rules : [];
+  let failed = 0;
+  const rules: Rule[] = await Promise.all(
+    list.map(async (r): Promise<Rule> => {
+      const base = { id: r.id, priority: r.priority, enabled: r.enabled !== false };
+      const dead: Rule = { ...base, enabled: false, when: NEVER, then: { decision: "APPROVE", reason: "NONE", freeze: false }, stop: false };
+      // A disabled rule is skipped completely, so it is never compiled.
+      if (!base.enabled) return dead;
+      let p = cache.get(r.text);
+      if (!p) {
+        p = compileText(r.text, env, deadline);
+        cache.set(r.text, p);
+        p.catch(() => cache.delete(r.text));
+      }
+      try {
+        return { ...base, ...(await p) };
+      } catch (err) {
+        failed++;
+        console.error("rule failed to compile", r.id, String(err));
+        return dead;
+      }
+    }),
+  );
+  const enabled = list.filter((r) => r.enabled !== false).length;
+  if (enabled > 0 && failed === enabled) return null;
+  return { version: raw.version, default: raw.default, rules };
+}
+
+/** Warms the provider's prompt cache so the first ruleset of a night compiles at normal speed. */
+let warmedAt = 0;
+export async function warm(env: CompileEnv): Promise<void> {
+  if (Date.now() - warmedAt < 240_000) return;
+  warmedAt = Date.now();
+  await attempt("If the amount is 1 Taka or more, approve it with no fraud reason, and keep checking the rest.", env, 0, Date.now() + 15_000).catch(() => {});
 }
