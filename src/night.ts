@@ -74,6 +74,8 @@ export class Night extends DurableObject<CompileEnv> {
         rulesSeq: 0,
         rules: { default: c.rules.default ?? { decision: "APPROVE", reason: "NONE" }, rules: [] },
       };
+      // The night exists from this moment, even if the object is evicted before the rules compile.
+      void this.ctx.storage.put("meta", this.m);
     }
     const m = this.m;
     if (MONEY_IN.includes(e.type) || MONEY_OUT.includes(e.type)) {
@@ -89,6 +91,10 @@ export class Night extends DurableObject<CompileEnv> {
     if (seq < m.next) return err(409, "STALE_SEQ");
     const waiting = this.pending.get(seq);
     if (waiting) return waiting.hash === hash ? waiting.promise : err(409, "PAYLOAD_MISMATCH");
+    // A later event has already waited out the gap timeout for this slot (the queue may be busy
+    // compiling a ruleset, so the timer has not skipped it yet): this copy is too late.
+    const now = Date.now();
+    for (const [k, q] of this.pending) if (k > seq && now - q.arrived >= m.gap) return err(409, "STALE_SEQ");
 
     let resolve!: (r: Reply) => void;
     const promise = new Promise<Reply>((r) => (resolve = r));
@@ -137,8 +143,8 @@ export class Night extends DurableObject<CompileEnv> {
   }
 
   /**
-   * While later events wait on a missing seq, give that slot up gap_timeout_ms after the earliest
-   * waiting event arrived. The deadline hangs on that arrival, so further arrivals never extend it,
+   * While later events wait on a missing seq, give that slot up gap_timeout_ms after the first of
+   * the waiting events arrived. The deadline hangs on that arrival, so further arrivals never extend it,
    * and several lost slots in a row are all given up together.
    */
   private armGapTimer() {
@@ -146,8 +152,8 @@ export class Night extends DurableObject<CompileEnv> {
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.pending.size === 0) return;
-    const low = Math.min(...this.pending.keys());
-    const wait = Math.max(0, this.pending.get(low)!.arrived + m.gap - Date.now());
+    const oldest = Math.min(...[...this.pending.values()].map((q) => q.arrived));
+    const wait = Math.max(0, oldest + m.gap - Date.now());
     this.timer = setTimeout(() => {
       this.timer = null;
       if (this.draining || this.pending.size === 0) return;
@@ -182,14 +188,16 @@ export class Night extends DurableObject<CompileEnv> {
         const ack = setTimeout(() => p.resolve(reply), Math.max(0, p.arrived + ANSWER_BY_MS - Date.now()));
         let rs: Ruleset | null | "late" = "late";
         for (;;) {
-          const r = await Promise.race([p.compile!, new Promise<"tick">((ok) => setTimeout(() => ok("tick"), 150))]);
+          // Hold the queue only until the oldest request behind this one nears its own limit.
+          const others = [...this.pending.values()].filter((q) => q !== p).map((q) => q.arrived);
+          const left = others.length ? Math.min(...others) + ANSWER_BY_MS - Date.now() : 150;
+          const tick = new Promise<"tick">((ok) => setTimeout(() => ok("tick"), Math.max(0, Math.min(150, left))));
+          const r = await Promise.race([p.compile!, tick]);
           if (r !== "tick") {
             rs = r;
             break;
           }
-          // Stop holding the queue once a request behind this one nears its own limit.
-          const now = Date.now();
-          if ([...this.pending.values()].some((q) => q !== p && now - q.arrived > ANSWER_BY_MS)) break;
+          if (left <= 0) break;
         }
         clearTimeout(ack);
         if (rs === "late") {

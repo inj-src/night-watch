@@ -63,6 +63,7 @@ function checkCond(c: any, depth = 0): Cond {
   // List operators always take a list. Element and scalar types are left alone: the desk may name
   // a mismatching type on purpose.
   if (["in", "not_in", "contains_any"].includes(c.op) && !Array.isArray(c.value)) throw new Error("list expected");
+  if (c.op === "contains_any" && c.value.some((v: unknown) => typeof v !== "string")) throw new Error("strings expected");
   return { fact: c.fact, op: c.op, value: c.value ?? null };
 }
 
@@ -91,8 +92,9 @@ const cache = new Map<string, Promise<Body>>();
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-async function attempt(text: string, env: CompileEnv, delayMs: number, deadline: number): Promise<Body> {
+async function attempt(text: string, env: CompileEnv, delayMs: number, deadline: number, done?: AbortSignal): Promise<Body> {
   if (delayMs) await sleep(delayMs);
+  if (done?.aborted) throw new Error("another attempt already answered");
   const left = deadline - Date.now();
   if (left < 500) throw new Error("compile deadline");
   const openai = createOpenAI({ apiKey: env.OPENAI_API_KEY, baseURL: env.OPENAI_BASE_URL || undefined });
@@ -102,7 +104,7 @@ async function attempt(text: string, env: CompileEnv, delayMs: number, deadline:
     prompt: `Rule text:\n${text}`,
     providerOptions: { openai: { reasoningEffort: env.REASONING || "medium" } },
     maxRetries: 0,
-    abortSignal: AbortSignal.timeout(left),
+    abortSignal: done ? AbortSignal.any([done, AbortSignal.timeout(left)]) : AbortSignal.timeout(left),
   });
   return checkBody(out);
 }
@@ -111,8 +113,14 @@ async function attempt(text: string, env: CompileEnv, delayMs: number, deadline:
  * Hedged: a second and third request start if the first is slow, and the first valid answer wins.
  * Model latency has a long tail, and the grader's limit per request is 8 seconds.
  */
-function compileText(text: string, env: CompileEnv, deadline: number): Promise<Body> {
-  return Promise.any([0, 2000, 4500, 9000].map((d) => attempt(text, env, d, deadline)));
+async function compileText(text: string, env: CompileEnv, deadline: number): Promise<Body> {
+  // Once one attempt answers, the others are cancelled or never start: a fast rule costs one call.
+  const done = new AbortController();
+  try {
+    return await Promise.any([0, 2000, 4500, 9000].map((d) => attempt(text, env, d, deadline, done.signal)));
+  } finally {
+    done.abort();
+  }
 }
 
 const NEVER: Body["when"] = { any: [] };
